@@ -16,7 +16,7 @@ load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 
 if not BOT_TOKEN:
-    raise ValueError("BOT_TOKEN topilmadi! .env faylini yoki Render Environment sozlamalarini tekshiring.")
+    raise ValueError("BOT_TOKEN topilmadi! Render Environment sozlamalarini tekshiring.")
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN)
@@ -24,30 +24,24 @@ dp = Dispatcher()
 
 
 def download_audio_sync(query: str, output_base: Path) -> tuple[Path, str]:
-    """Qo'shiqni qidirib, MP3 formatida yuklab oladi."""
+    """SoundCloud orqali qo'shiqni qidirib, tayyor MP3 yuklab oladi."""
     ydl_opts = {
-        "format": "bestaudio/best",
-        "outtmpl": str(output_base),
+        "format": "bestaudio[ext=mp3]/bestaudio/best",
+        "outtmpl": str(output_base) + ".%(ext)s",
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
-        "postprocessors": [
-            {
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "192",
-            }
-        ],
     }
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(f"ytsearch1:{query}", download=True)
+        info = ydl.extract_info(f"scsearch1:{query}", download=True)
         if "entries" in info and info["entries"]:
-            title = info["entries"][0].get("title", query)
+            entry = info["entries"][0]
         else:
-            title = info.get("title", query)
+            entry = info
+        title = entry.get("title", query)
+        downloaded_file = Path(ydl.prepare_filename(entry))
 
-    final_mp3 = output_base.with_suffix(".mp3")
-    return final_mp3, title
+    return downloaded_file, title
 
 
 @dp.message(CommandStart())
@@ -66,16 +60,16 @@ async def handle_music_search(message: Message):
     temp_base = Path(__file__).with_name(f"track_{message.from_user.id}_{message.message_id}")
     status_msg = await message.answer("⏳ Qidirilmoqda va yuklanmoqda...")
 
-    mp3_path = None
+    audio_path = None
     try:
-        mp3_path, track_title = await asyncio.to_thread(download_audio_sync, query, temp_base)
+        audio_path, track_title = await asyncio.to_thread(download_audio_sync, query, temp_base)
 
-        if not mp3_path or not mp3_path.is_file():
+        if not audio_path or not audio_path.is_file():
             await status_msg.edit_text("❌ Kechirasiz, bu qo‘shiqni topib bo‘lmadi.")
             return
 
         await message.answer_audio(
-            audio=FSInputFile(mp3_path),
+            audio=FSInputFile(audio_path),
             title=track_title,
         )
         await status_msg.delete()
@@ -83,13 +77,13 @@ async def handle_music_search(message: Message):
     except TelegramAPIError:
         logging.exception("Telegramga yuborishda xatolik")
         await status_msg.edit_text("❌ Fayl hajmi juda katta yoki yuborishda xatolik yuz berdi.")
-    except Exception:
+    except Exception as e:
         logging.exception("Yuklashda xatolik")
-        await status_msg.edit_text("❌ Qo‘shiqni yuklashda xatolik yuz berdi. Boshqa nom bilan urinib ko‘ring.")
+        await status_msg.edit_text(f"❌ Xatolik: {str(e)[:250]}")
     finally:
-        if mp3_path and mp3_path.is_file():
+        if audio_path and audio_path.is_file():
             try:
-                mp3_path.unlink()
+                audio_path.unlink()
             except OSError:
                 logging.exception("Vaqtinchalik faylni o'chirib bo'lmadi")
 
