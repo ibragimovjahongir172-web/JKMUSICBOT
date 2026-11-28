@@ -1,367 +1,117 @@
 import asyncio
-import html
 import logging
 import os
-import re
-from collections import OrderedDict
-from itertools import count
-from urllib.parse import parse_qs, urlsplit
+from pathlib import Path
 
-import aiohttp
-from yt_dlp import YoutubeDL
 from aiogram import Bot, Dispatcher, F
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramAPIError, TelegramNetworkError
-from aiogram.filters import Command, CommandStart
-from aiogram.types import (
-    BufferedInputFile,
-    CallbackQuery,
-    
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    Message,
-) 
+from aiogram.filters import CommandStart
+from aiogram.types import Message, FSInputFile
+from aiogram.exceptions import TelegramAPIError
+from aiohttp import web
 from dotenv import load_dotenv
+import yt_dlp
 
+# .env faylidan yoki Render Environment'dan tokenni o'qish
 load_dotenv()
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-RAPIDAPI_KEY = os.getenv("RAPIDAPI_KEY", "").strip()
-YOUTUBE_MP3_API = "https://youtube-mp36.p.rapidapi.com/dl"
-YOUTUBE_MP3_HOST = "youtube-mp36.p.rapidapi.com"
-PAGE_SIZE = 10
-STARTUP_MAX_ATTEMPTS = 5
-MAX_AUDIO_SIZE = 50 * 1024 * 1024
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+
+if not BOT_TOKEN:
+    raise ValueError("BOT_TOKEN topilmadi! .env faylini yoki Render Environment sozlamalarini tekshiring.")
 
 logging.basicConfig(level=logging.INFO)
+bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-# Qidiruv natijalarini vaqtincha saqlash (oxirgi 500 ta qidiruv)
-CACHE: "OrderedDict[int, dict]" = OrderedDict()
-_sid = count(1)
-_session: aiohttp.ClientSession | None = None
-_bot_username = ""
 
-
-def session() -> aiohttp.ClientSession:
-    global _session
-    if _session is None or _session.closed:
-        _session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
-    return _session
-
-
-def youtube_video_id(value: str) -> str | None:
-    parsed = urlsplit(value.strip())
-    host = (parsed.hostname or "").lower()
-    if host not in {
-        "youtube.com",
-        "www.youtube.com",
-        "m.youtube.com",
-        "music.youtube.com",
-        "youtu.be",
-        "www.youtu.be",
-    }:
-        return None
-
-    if host.endswith("youtu.be"):
-        video_id = parsed.path.strip("/").split("/", 1)[0]
-    elif parsed.path == "/watch":
-        video_id = parse_qs(parsed.query).get("v", [""])[0]
-    else:
-        parts = parsed.path.strip("/").split("/")
-        video_id = parts[1] if len(parts) == 2 and parts[0] in {"embed", "shorts", "live"} else ""
-
-    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
-        raise ValueError("YouTube video havolasi noto'g'ri yoki video ID topilmadi.")
-    return video_id
-
-
-async def fetch_youtube_mp3(video_id: str) -> tuple[str, bytes]:
-    headers = {
-        "X-RapidAPI-Key": RAPIDAPI_KEY,
-        "X-RapidAPI-Host": YOUTUBE_MP3_HOST,
-    }
-
-    for attempt in range(6):
-        async with session().get(
-            YOUTUBE_MP3_API,
-            params={"id": video_id},
-            headers=headers,
-        ) as response:
-            response.raise_for_status()
-            result = await response.json(content_type=None)
-
-        if not isinstance(result, dict):
-            raise RuntimeError("RapidAPI kutilmagan javob qaytardi.")
-        if result.get("status") == "processing":
-            if attempt < 5:
-                await asyncio.sleep(2)
-                continue
-            raise RuntimeError(result.get("msg") or "Audio tayyor bo'lmadi.")
-
-        audio_url = result.get("link")
-        if result.get("status") != "ok" or not isinstance(audio_url, str):
-            raise RuntimeError(result.get("msg") or "RapidAPI audio havolasini qaytarmadi.")
-
-        parsed_audio_url = urlsplit(audio_url)
-        if parsed_audio_url.scheme != "https" or not parsed_audio_url.hostname:
-            raise RuntimeError("RapidAPI yaroqsiz audio havolasini qaytardi.")
-
-        timeout = aiohttp.ClientTimeout(total=120)
-        async with session().get(audio_url, timeout=timeout) as response:
-            response.raise_for_status()
-            if response.content_length and response.content_length > MAX_AUDIO_SIZE:
-                raise ValueError("Audio fayli Telegram yuborish limitidan katta.")
-
-            chunks = []
-            size = 0
-            async for chunk in response.content.iter_chunked(64 * 1024):
-                size += len(chunk)
-                if size > MAX_AUDIO_SIZE:
-                    raise ValueError("Audio fayli Telegram yuborish limitidan katta.")
-                chunks.append(chunk)
-
-        if not size:
-            raise RuntimeError("Audio fayli bo'sh.")
-        title = str(result.get("title") or "YouTube audio")
-        return title, b"".join(chunks)
-
-    raise RuntimeError("Audio tayyor bo'lmadi.")
-
-
-def _search_youtube(query: str) -> list[dict]:
-    options = {
+def download_audio_sync(query: str, output_base: Path) -> tuple[Path, str]:
+    """Qo'shiqni qidirib, MP3 formatida yuklab oladi."""
+    ydl_opts = {
+        "format": "bestaudio/best",
+        "outtmpl": str(output_base),
+        "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
-        "extract_flat": "in_playlist",
-        "noplaylist": True,
-        "skip_download": True,
-    }
-    with YoutubeDL(options) as ydl:
-        results = ydl.extract_info(f"ytsearch50:{query}", download=False)
-
-    tracks = []
-    for item in (results or {}).get("entries", []):
-        video_id = item.get("id")
-        if not isinstance(video_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
-            continue
-        duration = item.get("duration") or 0
-        tracks.append(
+        "postprocessors": [
             {
-                "id": video_id,
-                "title": str(item.get("title") or "YouTube audio"),
-                "artist": {"name": str(item.get("channel") or item.get("uploader") or "YouTube")},
-                "duration": int(duration) if isinstance(duration, (int, float)) else 0,
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "192",
             }
-        )
-    return tracks
+        ],
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(f"ytsearch1:{query}", download=True)
+        if "entries" in info and info["entries"]:
+            title = info["entries"][0].get("title", query)
+        else:
+            title = info.get("title", query)
 
-
-async def search_music(q: str) -> tuple[str, list[dict]]:
-    tracks = await asyncio.to_thread(_search_youtube, q)
-    return f"🔎 {q}", tracks
-
-
-def fmt_dur(sec: int) -> str:
-    return f"{sec // 60}:{sec % 60:02d}"
-
-
-def build_page(sid: int, page: int) -> tuple[str, InlineKeyboardMarkup]:
-    item = CACHE[sid]
-    tracks = item["tracks"]
-    total_pages = (len(tracks) - 1) // PAGE_SIZE + 1
-    page = max(0, min(page, total_pages - 1))
-    chunk = tracks[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
-
-    lines = [f"<b>{html.escape(item['title'])}</b>  ({len(tracks)} ta)\n"]
-    buttons = []
-    for i, t in enumerate(chunk, start=1):
-        lines.append(
-            f"{i}. {html.escape(t['artist']['name'])} — {html.escape(t['title'])} "
-            f"<i>{fmt_dur(t.get('duration', 0))}</i>"
-        )
-        buttons.append(InlineKeyboardButton(text=str(i), callback_data=f"t:{t['id']}"))
-
-    rows = [buttons[i:i + 5] for i in range(0, len(buttons), 5)]
-    nav = []
-    if page > 0:
-        nav.append(InlineKeyboardButton(text="◀️", callback_data=f"p:{sid}:{page - 1}"))
-    nav.append(InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data="noop"))
-    if page < total_pages - 1:
-        nav.append(InlineKeyboardButton(text="▶️", callback_data=f"p:{sid}:{page + 1}"))
-    rows.append(nav)
-    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+    final_mp3 = output_base.with_suffix(".mp3")
+    return final_mp3, title
 
 
 @dp.message(CommandStart())
-async def cmd_start(m: Message):
-    await m.answer(
-        "🎧 <b>JK music bot</b>ga xush kelibsiz!\n\n"
-        "Artist yoki qo'shiq nomini yozing, masalan:\n"
-        "• <code>Macan</code>\n"
-        "• <code>Macan Asphalt 8</code>\n\n"
-        "Ro'yxatdan raqamni bossangiz to'liq audio yuboriladi.\n"
-        "YouTube havolasini ham yuborishingiz mumkin."
+async def cmd_start(message: Message):
+    await message.answer(
+        "👋 Salom! Menga qo‘shiq nomi yoki ijrochi ismini yozing, men sizga to‘liq audioni topib beraman."
     )
 
 
-@dp.message(Command("help"))
-async def cmd_help(m: Message):
-    await m.answer(
-        "Artist yoki qo'shiq nomini yozing. Natijalar ro'yxat bo'lib chiqadi, "
-        "raqamni bossangiz to'liq audio keladi. YouTube havolasini ham yuborishingiz mumkin. "
-        "◀️ ▶️ tugmalari bilan sahifalarni almashtiring."
-    )
-
-
-@dp.message(F.text & ~F.text.startswith("/"))
-async def on_text(m: Message, bot: Bot):
-    q = m.text.strip()
-    try:
-        video_id = youtube_video_id(q)
-    except ValueError as e:
-        await m.answer(str(e))
+@dp.message(F.text)
+async def handle_music_search(message: Message):
+    query = message.text.strip()
+    if not query:
         return
 
-    if video_id:
-        if not RAPIDAPI_KEY:
-            await m.answer("❌ .env faylida <code>RAPIDAPI_KEY</code> sozlanmagan.")
+    temp_base = Path(__file__).with_name(f"track_{message.from_user.id}_{message.message_id}")
+    status_msg = await message.answer("⏳ Qidirilmoqda va yuklanmoqda...")
+
+    mp3_path = None
+    try:
+        mp3_path, track_title = await asyncio.to_thread(download_audio_sync, query, temp_base)
+
+        if not mp3_path or not mp3_path.is_file():
+            await status_msg.edit_text("❌ Kechirasiz, bu qo‘shiqni topib bo‘lmadi.")
             return
 
-        wait = await m.answer("🎵 MP3 tayyorlanmoqda...")
-        try:
-            title, audio = await fetch_youtube_mp3(video_id)
-            filename = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", title).strip(" .")[:120] or "audio"
-            await bot.send_audio(
-                chat_id=m.chat.id,
-                audio=BufferedInputFile(audio, filename=f"{filename}.mp3"),
-                title=title[:64],
-                caption="🎧 @" + _bot_username,
-            )
-            try:
-                await wait.delete()
-            except TelegramAPIError:
-                logging.warning("Could not remove YouTube MP3 progress message")
-        except (
-            aiohttp.ClientError,
-            asyncio.TimeoutError,
-            RuntimeError,
-            ValueError,
-            TelegramAPIError,
-        ):
-            logging.exception("YouTube MP3 error")
-            await wait.edit_text(
-                "❌ MP3 olib bo'lmadi. RapidAPI kaliti, limiti yoki video havolasini tekshiring."
-            )
-        return
+        await message.answer_audio(
+            audio=FSInputFile(mp3_path),
+            title=track_title,
+        )
+        await status_msg.delete()
 
-    wait = await m.answer("🔎 Qidirilmoqda...")
-    try:
-        title, tracks = await search_music(q)
+    except TelegramAPIError:
+        logging.exception("Telegramga yuborishda xatolik")
+        await status_msg.edit_text("❌ Fayl hajmi juda katta yoki yuborishda xatolik yuz berdi.")
     except Exception:
-        logging.exception("search error")
-        await wait.edit_text("❌ Xatolik yuz berdi, birozdan keyin qayta urinib ko'ring.")
-        return
-    if not tracks:
-        await wait.edit_text("😕 Hech narsa topilmadi. Boshqacha yozib ko'ring.")
-        return
-
-    sid = next(_sid)
-    CACHE[sid] = {"title": title, "tracks": tracks}
-    while len(CACHE) > 500:
-        CACHE.popitem(last=False)
-
-    text, kb = build_page(sid, 0)
-    await wait.edit_text(text, reply_markup=kb)
+        logging.exception("Yuklashda xatolik")
+        await status_msg.edit_text("❌ Qo‘shiqni yuklashda xatolik yuz berdi. Boshqa nom bilan urinib ko‘ring.")
+    finally:
+        if mp3_path and mp3_path.is_file():
+            try:
+                mp3_path.unlink()
+            except OSError:
+                logging.exception("Vaqtinchalik faylni o'chirib bo'lmadi")
 
 
-@dp.callback_query(F.data.startswith("p:"))
-async def on_page(c: CallbackQuery):
-    _, sid, page = c.data.split(":")
-    sid = int(sid)
-    if sid not in CACHE:
-        await c.answer("Qidiruv eskirgan, qaytadan yozing.", show_alert=True)
-        return
-    text, kb = build_page(sid, int(page))
-    await c.message.edit_text(text, reply_markup=kb)
-    await c.answer()
+# Render Web Service o'chib qolmasligi uchun kichik HTTP server
+async def handle_ping(request):
+    return web.Response(text="JK Music Bot ishlayapti!")
 
 
-@dp.callback_query(F.data == "noop")
-async def on_noop(c: CallbackQuery):
-    await c.answer()
-
-
-@dp.callback_query(F.data.startswith("t:"))
-async def on_track(c: CallbackQuery, bot: Bot):
-    track_id = c.data.split(":")[1]
-    await c.answer("⏳ Yuklanmoqda...")
-    try:
-        title, audio = await fetch_youtube_mp3(track_id)
-        filename = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", title).strip(" .")[:120] or "audio"
-        await bot.send_audio(
-            chat_id=c.message.chat.id,
-            audio=BufferedInputFile(audio, filename=f"{filename}.mp3"),
-            title=title[:64],
-            caption="🎧 @" + _bot_username,
-        )
-    except (
-        aiohttp.ClientError,
-        asyncio.TimeoutError,
-        RuntimeError,
-        ValueError,
-        TelegramAPIError,
-    ):
-        logging.exception("send error")
-        await c.message.answer(
-            "❌ To'liq audio yuborilmadi. RapidAPI kaliti, limiti yoki video manbasini tekshiring."
-        )
-
-
-from aiohttp import web
-
-
-async def _health_check(request):
-    return web.Response(text="Bot is running!")
-
-
-async def _start_web_server():
+async def start_web_server():
     app = web.Application()
-    app.router.add_get("/", _health_check)
+    app.router.add_get("/", handle_ping)
     runner = web.AppRunner(app)
     await runner.setup()
-    port = int(os.getenv("PORT", 8080))
+    port = int(os.environ.get("PORT", 8080))
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
 
 
 async def main():
-    global _bot_username
-    if not BOT_TOKEN:
-        raise SystemExit("BOT_TOKEN topilmadi. .env faylga tokenni yozing.")
-    await _start_web_server()
-    bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    try:
-        for attempt in range(1, STARTUP_MAX_ATTEMPTS + 1):
-            try:
-                _bot_username = (await bot.get_me()).username or ""
-                break
-            except TelegramNetworkError:
-                if attempt == STARTUP_MAX_ATTEMPTS:
-                    raise
-                delay = min(2 ** (attempt - 1), 30)
-                logging.warning(
-                    "Telegram API is unreachable; retrying in %s seconds (%s/%s).",
-                    delay,
-                    attempt,
-                    STARTUP_MAX_ATTEMPTS,
-                )
-                await asyncio.sleep(delay)
-        await dp.start_polling(bot)
-    finally:
-        if _session and not _session.closed:
-            await _session.close()
-        await bot.session.close()
+    await start_web_server()
+    await dp.start_polling(bot)
 
 
 if __name__ == "__main__":
