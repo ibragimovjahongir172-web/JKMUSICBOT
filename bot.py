@@ -318,10 +318,28 @@ async def on_track(c: CallbackQuery, bot: Bot):
         )
 
 
+from aiohttp import web
+
+
+async def _health_check(request):
+    return web.Response(text="Bot is running!")
+
+
+async def _start_web_server():
+    app = web.Application()
+    app.router.add_get("/", _health_check)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.getenv("PORT", 8080))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+
+
 async def main():
     global _bot_username
     if not BOT_TOKEN:
         raise SystemExit("BOT_TOKEN topilmadi. .env faylga tokenni yozing.")
+    await _start_web_server()
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     try:
         for attempt in range(1, STARTUP_MAX_ATTEMPTS + 1):
