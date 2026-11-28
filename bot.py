@@ -24,7 +24,7 @@ dp = Dispatcher()
 
 
 def download_audio_sync(query: str, output_base: Path) -> tuple[Path, str]:
-    """SoundCloud orqali qo'shiqni qidirib, tayyor MP3 yuklab oladi."""
+    """SoundCloud orqali 5 ta natijani tekshirib, DRM'siz ochiq MP3 yuklab oladi."""
     ydl_opts = {
         "format": "bestaudio[ext=mp3]/bestaudio/best",
         "outtmpl": str(output_base) + ".%(ext)s",
@@ -33,15 +33,24 @@ def download_audio_sync(query: str, output_base: Path) -> tuple[Path, str]:
         "no_warnings": True,
     }
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(f"scsearch1:{query}", download=True)
-        if "entries" in info and info["entries"]:
-            entry = info["entries"][0]
-        else:
-            entry = info
-        title = entry.get("title", query)
-        downloaded_file = Path(ydl.prepare_filename(entry))
+        # Avval yuklab olmasdan 5 ta natijani qidiramiz
+        search_info = ydl.extract_info(f"scsearch5:{query}", download=False)
+        entries = search_info.get("entries", [])
 
-    return downloaded_file, title
+        for entry in entries:
+            if not entry:
+                continue
+            try:
+                # Har bir natijani yuklab ko'ramiz, DRM bo'lsa keyingisiga o'tadi
+                ydl.download([entry["webpage_url"]])
+                title = entry.get("title", query)
+                downloaded_file = Path(ydl.prepare_filename(entry))
+                if downloaded_file.is_file():
+                    return downloaded_file, title
+            except Exception:
+                continue
+
+    raise ValueError("Bu qo‘shiqning ochiq versiyasi topilmadi. Boshqa nom bilan urinib ko‘ring.")
 
 
 @dp.message(CommandStart())
